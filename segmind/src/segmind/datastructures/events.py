@@ -321,3 +321,50 @@ class LossOfContainmentEvent(EventWithTrackedObjects):
     """
 
     ...
+
+
+####################################################
+@dataclass
+class AirGapEccentricityEvent(EventWithTrackedObjects):
+    """Wird ausgelöst, wenn die Luftspalt-Exzentrizität am Generator den Grenzwert überschreitet."""
+    eccentricity_percent: float = 0.0
+    current_air_gap_mm: float = 0.0
+
+
+@dataclass(kw_only=True, eq=False)
+class FaultEvent(EventWithTrackedObjects, ABC):
+    """
+    A fault indicator of a semantic annotation (see
+    :meth:`~semantic_digital_twin.semantic_annotations.mixins.HasFaultIndicators.fault_indicators`)
+    became true or false. The tracked object is the annotation's body.
+
+    A fault lasts from its :class:`FaultStartEvent` to its :class:`FaultEndEvent`.
+    """
+
+    annotation_name: str
+    """The class of the semantic annotation the fault belongs to, e.g. ``GeneratorRotor``."""
+
+    fault: str
+    """The name of the fault indicator, e.g. ``has_excessive_eccentricity``."""
+
+    def __str__(self) -> str:
+        return (f"{self.__class__.__name__}: {self.annotation_name}.{self.fault} "
+                f"on {self.tracked_object.name} - {self.timestamp}")
+
+    def __eq__(self, other) -> bool:
+        return (super().__eq__(other)
+                and self.annotation_name == other.annotation_name
+                and self.fault == other.fault)
+
+    def __hash__(self) -> int:
+        return hash((super().__hash__(), self.annotation_name, self.fault))
+
+
+@dataclass(kw_only=True, eq=False)
+class FaultStartEvent(FaultEvent):
+    """A fault indicator became true."""
+
+
+@dataclass(kw_only=True, eq=False)
+class FaultEndEvent(FaultEvent):
+    """A fault indicator became false again."""

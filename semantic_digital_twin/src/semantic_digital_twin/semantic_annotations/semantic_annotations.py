@@ -46,6 +46,7 @@ from semantic_digital_twin.semantic_annotations.mixins import (
     HasGraspCandidates,
     HasPinchableWall,
     HasRim,
+    HasFaultIndicators,
 )
 from krrood.entity_query_language.factories import and_, or_
 from krrood.entity_query_language.query.match import Match
@@ -1954,33 +1955,129 @@ class CoffeeMachine(HasRootBody):
 
 #########################################
 ########## wind turbine #################
+#########################################
 
 @dataclass(eq=False)
-class Sensor(SemanticAnnotation):
+class TurbineSensor(SemanticAnnotation):
     """
     A device that detects a physical or chemical change in the environment.
     """
 
 @dataclass(eq=False)
-class Anemometer(Sensor):
+class Anemometer(SemanticAnnotation, HasFaultIndicators):
     """
     An instrument used to measure wind speed and air pressure.
     """
+
+    # The anemometer body mounted on the nacelle roof
+    body: Optional[Body] = None
+
+    #### design parameters
+    # Largest permissible difference between the readings of the two anemometers on the
+    #   nacelle (in metres per second); healthy Senvion MM82 at Penmanshiel differ by
+    #   0.1 m/s in the median and 2.4 m/s at most in 99.9 % of their 10-min means
+    maximum_wind_speed_deviation: float = field(default=3.0, kw_only=True)
+
+    #### live state
+    # Current horizontal hub-height wind speed in metres per second
+    wind_speed: float = field(default=0.0, kw_only=True)
+
+    # Current reading of the second anemometer on the nacelle in metres per second, or
+    #   None when the turbine has only one
+    redundant_wind_speed: Optional[float] = field(default=None, kw_only=True)
+
+    #### derived indicators
+    @property
+    def has_implausible_wind_speed_reading(self) -> bool:
+        # returns whether a reading is negative (e.g. a broken 4-20 mA loop, which a
+        #   Senvion MM82 reads as -15 m/s) or the two anemometers differ by more than
+        #   `maximum_wind_speed_deviation`
+        readings = [self.wind_speed]
+        if self.redundant_wind_speed is not None:
+            readings.append(self.redundant_wind_speed)
+        return min(readings) < 0.0 or (
+            max(readings) - min(readings) > self.maximum_wind_speed_deviation
+        )
+
+    @classmethod
+    def fault_indicators(cls) -> tuple[property, ...]:
+        return (cls.has_implausible_wind_speed_reading,)
 
 @dataclass(eq=False)
 class Blade(SemanticAnnotation):
     """
     An aerodynamic structure that is part of a wind turbine.
-    Rotateable around its own axis by approx. 90 to 100 degrees (pitching)
+    Rotatable around its own axis by approx. 90 to 100 degrees (pitching)
     """
-    body: Optional[Body] = None
-    assembly_state: AssemblyState = field(default=AssemblyState.UNASSEMBLED, kw_only=True)
 
-    #def __init__(self, body: Optional[Body] = None, **kwargs):
-    #    super().__init__(**kwargs)
-    #    self.body = body
+    # The blade shell, from the root bolted to the hub to the tip
+    body: Optional[Body] = None
+
+    # Whether the blade is bolted to the hub
+    assembly_state: AssemblyState = field(
+        default=AssemblyState.UNASSEMBLED, kw_only=True
+    )
+
+    #### design parameters
+    # Distance from the blade root to the tip in metres.
+    length: float = field(default=63.0, kw_only=True)
+
+    # Smallest pitch angle the pitch drive can set (in radians)
+    minimum_pitch_angle: float = field(default=-0.08726646259971647, kw_only=True)
+
+    # Largest pitch angle the pitch drive can set (in radians)
+    maximum_pitch_angle: float = field(default=1.6580627893946132, kw_only=True)
+
+    # Pitch angle from which the blade is turned out of the wind (in radians)
+    feathered_pitch_angle: float = field(default=math.pi / 2, kw_only=True)
+
+    #### live state
+    # Number of lightning strikes the tip receptor has registered
+    lightning_strike_count: int = field(default=0, kw_only=True)
+
+    # Current loss of power against the design power curve that is caused by this blade,
+    #   as a fraction of the design power
+    power_curve_deficit: float = field(default=0.0, kw_only=True)
 
     @property
+    def pitch_angle(self) -> float | None:
+        # returns the current pitch angle in radians, or ``None`` when the blade has no
+        #   pitch joint
+        pitch_joint = self.joint()
+        if pitch_joint is None:
+            return None
+        return pitch_joint.position
+
+    ### fault flags
+    # Whether rain and particles have worn the gelcoat of the leading edge through to the
+    #   laminate
+    has_leading_edge_erosion: bool = field(default=False, kw_only=True)
+
+    # Whether the bond line of the trailing edge has split open
+    has_trailing_edge_crack: bool = field(default=False, kw_only=True)
+
+    # Whether a lightning strike has burnt or delaminated the shell next to the tip receptor
+    has_lightning_damage: bool = field(default=False, kw_only=True)
+
+    ### derived indicators
+    @property
+    def is_feathered(self) -> bool:
+        # returns whether the blade is turned out of the wind
+        return (
+            self.pitch_angle is not None
+            and self.pitch_angle >= self.feathered_pitch_angle
+        )
+
+    @property
+    def has_fault(self) -> bool:
+        # return: Whether the blade has any damage
+        return (
+            self.has_leading_edge_erosion
+            or self.has_trailing_edge_crack
+            or self.has_lightning_damage
+        )
+
+    #### pitch joint
     def joint(self):
         # Get the parent connection (=joint) used for adjusting the blade pitch angle.
         if self.body is None:
@@ -1993,14 +2090,13 @@ class Blade(SemanticAnnotation):
             # Checks if 'blade' or 'pitch' is in the joint name (e.g. blade_1_joint)
             if "blade" in conn_name or "pitch" in conn_name:
                 return self.body.parent_connection
-
         return None
 
     def rotate(self, angle):
         # set the pitch angle for this blade (in radians)
         # 0.0 rad = normal operation
         # ~1.57 rad (90 deg) = feathering position
-        j = self.joint
+        j = self.joint()
         #print(j)
         if j is not None:
             j.position = angle
@@ -2014,23 +2110,25 @@ class Brake(SemanticAnnotation):
     """
     A mechanical device or system that slows down or stops motion using friction.
     """
-    class BrakeState(Enum):
-        RELEASED = 1  # brake is open
-        ENGAGING = 2  # brake is closing
-        ENGAGED = 3   # brake is closed
-        FAULT = 4     # error
+    #class BrakeState(Enum):
+    #    RELEASED = 1  # brake is open
+    #    ENGAGING = 2  # brake is closing
+    #    ENGAGED = 3   # brake is closed
+    #    FAULT = 4     # error
 
-    state: "BrakeState" = field(default=BrakeState.RELEASED, kw_only=True)
+    #### live state (the state FAULT doubles as a fault flag)
+    #state: "BrakeState" = field(default=BrakeState.RELEASED, kw_only=True)
 
-    # returns ture if brake is active
-    @property
-    def is_active(self):
-        return self.state in (self.BrakeState.ENGAGING, self.BrakeState.ENGAGED)
+    #### derived indicators
+    # returns true if brake is active
+    #@property
+    #def is_active(self):
+    #    return self.state in (self.BrakeState.ENGAGING, self.BrakeState.ENGAGED)
 
     # returns the state of the brake
-    @property
-    def brake_state(self):
-        return self.state
+    #@property
+    #def brake_state(self):
+    #    return self.state
 
 @dataclass(eq=False)
 class BrakeDisc(Brake):
@@ -2045,23 +2143,150 @@ class BrakeCaliper(Brake):
     """
 
 @dataclass(eq=False)
-class Hub(SemanticAnnotation):
+class Hub(SemanticAnnotation, HasFaultIndicators):
     """
     A central component of a wind turbine that connects the rotor blades to the main shaft.
     """
 
+    #### structure and assembly
+    # The hub casting the blades are bolted to
+    body: Body | None = None
+
+    # The blades bolted to the hub
+    blades: list[Blade] = field(default_factory=list, kw_only=True)
+
+    #### design parameters
+    # Largest permissible difference between the pitch angle of one blade
+    #   and the median pitch angle of all blades (in radians)
+    maximum_pitch_deviation: float = field(
+        default=math.radians(0.25), kw_only=True
+    )
+
+    #### derived indicators
+    @property
+    def largest_pitch_deviation(self) -> float | None:
+        # returns the largest difference between the pitch angle of a blade and the median
+        #   pitch angle of all blades, in radians, or ``None`` when a blade has no pitch joint
+        pitch_angles = [blade.pitch_angle for blade in self.blades]
+        if not pitch_angles or None in pitch_angles:
+            return None
+        median_pitch_angle = float(np.median(pitch_angles))
+        return max(abs(angle - median_pitch_angle) for angle in pitch_angles)
+
+    @property
+    def has_pitch_deviation(self) -> bool:
+        # returns whether a blade is pitched further from the others than
+        #   `maximum_pitch_deviation` permits
+        deviation = self.largest_pitch_deviation
+        return deviation is not None and deviation > self.maximum_pitch_deviation
+
+    @classmethod
+    def fault_indicators(cls) -> tuple[property, ...]:
+        return (cls.has_pitch_deviation,)
+
 @dataclass(eq=False)
-class Nacelle(SemanticAnnotation):
+class Nacelle(SemanticAnnotation, HasFaultIndicators):
     """
     A weatherproof cover or housing located at the top of a wind turbine tower.
     """
 
+    # The nacelle housing
+    body: Optional[Body] = None
+
+    #### design parameters
+    # Highest permissible air temperature inside the nacelle (in degrees Celsius); at
+    #   Penmanshiel 99.9 % of the 10-min maxima stay below 33 °C
+    maximum_interior_temperature: float = field(default=45.0, kw_only=True)
+
+    #### live state
+    # Current air temperature inside the nacelle (in degrees Celsius)
+    interior_temperature: float = field(default=20.0, kw_only=True)
+
+    #### derived indicators
+    @property
+    def has_overheated_interior(self) -> bool:
+        # returns whether the air inside the nacelle is hotter than permitted
+        return self.interior_temperature > self.maximum_interior_temperature
+
+    @classmethod
+    def fault_indicators(cls) -> tuple[property, ...]:
+        return (cls.has_overheated_interior,)
+
 @dataclass(eq=False)
-class Gearbox(SemanticAnnotation):
+class Gearbox(SemanticAnnotation, HasFaultIndicators):
     """
     A mechanical device that converts the slow, high-torque rotation of the
     turbine's rotor blades into a fast, low-torque rotation.
     """
+
+    #### structure and assembly
+    # The gearbox housing on the drivetrain
+    body: Body | None = None
+
+    # The slow shaft that drives the gearbox
+    main_shaft: MainShaft | None = field(default=None, kw_only=True)
+
+    # The generator rotor the gearbox drives through the fast shaft
+    generator_rotor: GeneratorRotor | None = field(default=None, kw_only=True)
+
+    #### design parameters
+    # Speed of the generator rotor divided by the speed of the main shaft
+    # (NREL 5-MW reference turbine)
+    ratio: float = field(default=97.0, kw_only=True)
+
+    # Largest permissible relative difference between the measured speed ratio and `ratio`
+    maximum_speed_ratio_deviation: float = field(default=0.02, kw_only=True)
+
+    # Lowest main shaft speed at which the speed ratio is judged (in radians/s)
+    minimum_input_speed: float = field(default=0.3, kw_only=True)
+
+    # Largest permissible number of metal particles the oil debris sensor counts in the
+    #   gear oil within 10 minutes. At Penmanshiel 99.9 % of the healthy counts are 3 or
+    #    fewer, while the turbines' own particle alarms came with 31 to 100.
+    maximum_metal_particle_count: int = field(default=10, kw_only=True)
+
+
+    #### live state
+    # Number of metal particles the oil debris sensor counted in the gear oil within the
+    #     last 10 minutes; worn gears and bearings shed them
+    metal_particle_count: int = field(default=0, kw_only=True)
+
+
+    #### derived indicators
+    @property
+    def speed_ratio_deviation(self) -> float | None:
+
+        # returns the relative difference between the measured speed ratio and `ratio`,
+        # or ``None`` when a shaft is missing
+        # or the main shaft turns slower than :attr:`minimum_input_speed`
+
+        if self.main_shaft is None or self.generator_rotor is None:
+            return None
+        input_speed = self.main_shaft.rotational_speed
+        if abs(input_speed) < self.minimum_input_speed:
+            return None
+        return self.generator_rotor.rotational_speed / (input_speed * self.ratio) - 1.0
+
+    @property
+    def has_implausible_speed_ratio(self) -> bool:
+
+        # returns whether the measured speeds of main shaft and generator rotor differ from
+        # `ratio` by more than :attr:`maximum_speed_ratio_deviation`
+        deviation = self.speed_ratio_deviation
+        return (
+            deviation is not None
+            and abs(deviation) > self.maximum_speed_ratio_deviation
+        )
+
+    @property
+    def has_excessive_metal_particles(self) -> bool:
+        # returns whether the gear oil carries more metal particles
+        # than `maximum_metal_particle_count` permits
+        return self.metal_particle_count > self.maximum_metal_particle_count
+
+    @classmethod
+    def fault_indicators(cls) -> tuple[property, ...]:
+        return (cls.has_implausible_speed_ratio, cls.has_excessive_metal_particles)
 
 @dataclass(eq=False)
 class Filter(SemanticAnnotation):
@@ -2070,28 +2295,487 @@ class Filter(SemanticAnnotation):
     """
 
 @dataclass(eq=False)
-class Generator(SemanticAnnotation):
+class Generator(SemanticAnnotation, HasFaultIndicators):
     """
-    A device that coverts the kinematic energy of the wind into mechanical
-    energy and then into electrical energy.
+    A device that converts the mechanical rotation of the fast shaft into electrical
+    energy.
     """
 
-@dataclass(eq=False)
-class Tower(HasDoors):
+    # The generator housing on the drivetrain.
+    body: Body | None = None
+
+    # Whether the generator is mounted on the bedplate.
+    assembly_state: AssemblyState = field(
+        default=AssemblyState.UNASSEMBLED, kw_only=True)
+
+    # The rotor turning inside the generator.
+    rotor: GeneratorRotor | None = field(default=None, kw_only=True)
+
     """
-    A tall, vertical structure that supports the nacelle and the rotor blades of a wind turbine.
+    design parameters: nominal ratings (depend on the turbine type)
     """
-    # shows the assembly state
-    assembly_state: AssemblyState = field(default=AssemblyState.UNASSEMBLED, kw_only=True)
+    # Electrical power the generator delivers at full load (in watts)
+    rated_power: float = field(default=5.0e6, kw_only=True) # OpenFast NREL 5MW default
+    #rated_power: float = field(default=3.4e6, kw_only=True)
+
+    # Line-to-line voltage at the stator terminals at full load (in volts)
+    rated_voltage: float = field(default=690.0, kw_only=True)
+
+    # Mechanical speed of the generator shaft at full load (in radians/s)
+    rated_speed: float = field(default=122.91, kw_only=True)
+
+    # Electrical output power divided by the mechanical input power
+    #   (NREL 5-MW reference turbine)
+    efficiency: float = field(default=0.944, kw_only=True)
+
+    """
+    design parameters: permissible operating limits
+    """
+    # Highest temperature the stator winding insulation permits (in degrees Celsius)
+    maximum_winding_temperature: float = field(default=155.0, kw_only=True)
+
+    # Highest permissible temperature of the generator bearings (in degrees Celsius)
+    maximum_bearing_temperature: float = field(default=95.0, kw_only=True)
+
+    # Highest permissible root-mean-square vibration velocity of the housing (in m/s)
+    maximum_vibration_velocity: float = field(default=0.0045, kw_only=True)
+
+    # Lowest expected output power fraction under rated wind conditions
+    #   before a power loss fault is assumed
+    minimum_expected_load_fraction: float = field(default=0.8, kw_only=True)
+
+    # Largest permissible relative difference between :attr:`output_power` and
+    #  `expected_output_power`
+    maximum_power_deviation: float = field(default=0.06, kw_only=True)
+
+    # Lowest `expected_output_power`, as a fraction of `rated_power`, at which
+    #   the power reading is judged
+    minimum_checked_load_fraction: float = field(default=0.1, kw_only=True)
+
+
+    """
+    live state (updated from OpenFAST and sensors)
+    """
+    # Whether the generator is taken out of operation for maintenance.
+    is_under_maintenance: bool = field(default=False, kw_only=True)
+
+    # Electrical power the generator currently delivers (in watts)
+    # (OpenFast: GenPwr * 1000)
+    output_power: float = field(default=0.0, kw_only=True)
+
+    # Electromagnetic reaction torque currently applied by the generator (in newton metres Nm)
+    # (OpenFast: GenTq * 1000)
+    torque: float = field(default=0.0, kw_only=True)
+
+    # Current temperature of the stator winding (in degrees Celsius)
+    stator_winding_temperature: float = field(default=20.0, kw_only=True)
+
+    # Current temperature of the bearing on the gearbox side (in degrees Celsius)
+    drive_end_bearing_temperature: float = field(default=20.0, kw_only=True)
+
+    # Current temperature of the bearing on the slip-ring side (in degrees Celsius)
+    non_drive_end_bearing_temperature: float = field(default=20.0, kw_only=True)
+
+    # Current root-mean-square vibration velocity of the housing (in m/s)
+    vibration_velocity: float = field(default=0.0, kw_only=True)
+
+    # Current temperature inside the terminal box (in degrees Celsius)
+    terminal_box_temperature: float = field(default=20.0, kw_only=True)
+
+    # Current fill level of the bearing lubrication, as a fraction of the full level
+    lubricating_oil_level: float = field(default=1.0, kw_only=True)
+
+    # Current radial offset between the axes of the fast shaft and the generator shaft (in metres)
+    misalignment: float = field(default=0.0, kw_only=True)
+
+    """
+    fault flags (Liu et al. 2022)
+    """
+    # Whether a coil of the stator winding has failed.
+    has_coil_failure: bool = field(default=False, kw_only=True)
+
+    # Whether the electrical insulation of the copper winding in the stator is damaged
+    has_winding_insulation_failure: bool = field(default=False, kw_only=True)
+
+    # Whether the generator runs outside its permitted speed range
+    has_speed_failure: bool = field(default=False, kw_only=True)
+
+    # Whether the cooling fan has failed, so the generator heats up quickly under load
+    has_fan_failure: bool = field(default=False, kw_only=True)
+
+    # Whether the standstill heater has failed, so the generator
+    #   is not kept warm in standby and refuses a cold start at low temperatures
+    has_heater_failure: bool = field(default=False, kw_only=True)
+
+    # Whether the generator encoder delivers no or an implausible speed signal
+    has_encoder_failure: bool = field(default=False, kw_only=True)
+
+    # Whether a carbon brush is worn out or has lost contact with its slip ring
+    has_carbon_brush_failure: bool = field(default=False, kw_only=True)
+
+    # Whether the electrical contact between the slip rings and the carbon brushes
+    #   is interrupted or disturbed
+    has_collector_ring_failure: bool = field(default=False, kw_only=True)
+
+    # Whether the rotor brake pressure switch reports a wrong brake state
+    has_rotor_pressure_switch_failure: bool = field(default=False, kw_only=True)
+
+
+    """
+    derived indicators
+    """
+    @property
+    def load_fraction(self) -> float:
+        # returns the current output power (as a fraction of `rated_power`)
+        return self.output_power / self.rated_power
+
+    @property
+    def is_misaligned(self) -> bool:
+        # returns whether the generator shaft is offset from the fast shaft
+        return self.misalignment > 0.0
+
+    @property
+    def has_low_lubricating_oil_level(self) -> bool:
+        # returns whether the bearing lubrication is below its full level
+        return self.lubricating_oil_level < 1.0
+
+    @property
+    def has_overheated_winding(self) -> bool:
+        # returns whether the stator winding is hotter than its insulation permits
+        return self.stator_winding_temperature > self.maximum_winding_temperature
+
+    @property
+    def has_overheated_bearing(self) -> bool:
+        # returns whether either generator bearing is hotter than permitted
+        return (
+                max(
+                    self.drive_end_bearing_temperature,
+                    self.non_drive_end_bearing_temperature,)
+                > self.maximum_bearing_temperature)
+
+    @property
+    def is_vibrating_excessively(self) -> bool:
+        # returns whether the housing vibrates more than permitted
+        return self.vibration_velocity > self.maximum_vibration_velocity
+
+    @property
+    def expected_output_power(self) -> float | None:
+        # returns the electrical power in watts that `torque` and the rotor's speed
+        #  deliver at `efficiency`, or ``None`` without a rotor.
+
+        if self.rotor is None:
+            return None
+        return self.torque * self.rotor.rotational_speed * self.efficiency
+
+    @property
+    def power_deviation(self) -> float | None:
+        # returns the relative difference between :attr:`output_power` and
+        #   `expected_output_power`, or ``None`` while the expected power is below
+        #   `minimum_checked_load_fraction` of `rated_power`
+
+        expected_power = self.expected_output_power
+        if (
+            expected_power is None
+            or expected_power < self.minimum_checked_load_fraction * self.rated_power
+        ):
+            return None
+        return self.output_power / expected_power - 1.0
+
+    @property
+    def has_implausible_power_reading(self) -> bool:
+        # returns whether `output_power` differs from `expected_output_power`
+        #   by more than `maximum_power_deviation`
+
+        deviation = self.power_deviation
+        return deviation is not None and abs(deviation) > self.maximum_power_deviation
+
+    @classmethod
+    def fault_indicators(cls) -> tuple[property, ...]:
+        return (
+            cls.is_misaligned,
+            cls.has_low_lubricating_oil_level,
+            cls.has_overheated_winding,
+            cls.has_overheated_bearing,
+            cls.is_vibrating_excessively,
+            cls.has_implausible_power_reading,
+        )
+
+    @property
+    def has_fault(self) -> bool:
+        # returns whether the generator or its rotor has any fault or exceeds a limit.
+        rotor_has_fault = self.rotor is not None and self.rotor.has_fault
+
+        return (
+            rotor_has_fault
+            or self.is_misaligned
+            or self.has_low_lubricating_oil_level
+            or self.has_overheated_winding
+            or self.has_overheated_bearing
+            or self.is_vibrating_excessively
+            or self.has_coil_failure
+            or self.has_winding_insulation_failure
+            or self.has_speed_failure
+            or self.has_fan_failure
+            or self.has_heater_failure
+            or self.has_encoder_failure
+            or self.has_carbon_brush_failure
+            or self.has_collector_ring_failure
+            or self.has_rotor_pressure_switch_failure
+        )
+
 
 @dataclass(eq=False)
-class Rotor(SemanticAnnotation):
+class GeneratorRotor(SemanticAnnotation, HasFaultIndicators):
     """
-    The rotating part of a wind turbine that catches the
-    wind and converts its kinematic energy into mechanical rotational motion.
+    The rotating part of a generator, whose turning magnetic field induces the voltage
+    in the stator windings.
     """
-    # shows the assembly state
-    assembly_state: AssemblyState = field(default=AssemblyState.UNASSEMBLED, kw_only=True)
+
+    #### structure and assembly
+    # The rotor core on the generator shaft.
+    body: Body | None = None
+
+    # Whether the rotor is mounted in the generator.
+    assembly_state: AssemblyState = field(
+        default=AssemblyState.UNASSEMBLED, kw_only=True
+    )
+
+    """
+    design parameters
+    """
+    # Whether permanent magnets produce the rotor's magnetic field, instead of windings
+    #   fed through slip rings and carbon brushes
+    has_permanent_magnets: bool = field(default=False, kw_only=True)
+
+    # Number of magnetic north-south pole pairs around the rotor
+    pole_pair_count: int = field(default=2, kw_only=True)
+
+    # Number of electrical phases of the rotor winding
+    phase_count: int = field(default=3, kw_only=True)
+
+    # Number of coils of the rotor winding
+    coil_count: int = field(default=6, kw_only=True)
+
+    # Highest temperature the winding insulation permit (in degrees Celsius)
+    maximum_winding_temperature: float = field(default=155.0, kw_only=True)
+
+    # Highest permissible root-mean-square vibration velocity of the housing, (in m/s)
+    maximum_vibration_velocity: float = field(default=0.0045, kw_only=True)
+
+    # Highest permissible air-gap eccentricity between rotor and stator (in percent)
+    maximum_eccentricity_percent: float = field(default=15.0, kw_only=True)
+
+    # Frequency of the electrical grid the generator feeds (in hertz)
+    grid_frequency: float = field(default=50.0, kw_only=True)
+
+    # Design width of the radial air gap between rotor and stator when centred (in millimetres)
+    nominal_air_gap_mm: float = field(default=2.0, kw_only=True)
+
+    """
+    live state
+    """
+    # Current mechanical speed of the rotor in radians per second
+    rotational_speed: float = field(default=0.0, kw_only=True)
+
+    # Current temperature of the rotor winding (in degrees Celsius)
+    winding_temperature: float = field(default=20.0, kw_only=True)
+
+    # Current root-mean-square vibration velocity of the rotor (in m/s)
+    vibration_velocity: float = field(default=0.0, kw_only=True)
+
+    # Current minimum radial width of the air gap between rotor and stator under load (in millimetres)
+    current_air_gap_mm: float = field(default=2.0, kw_only=True)
+
+    # Offset of the rotor's axis from the stator's axis that stays at the same place on
+    #   the stator, as a fraction of the even air gap's width
+    static_air_gap_eccentricity: float = field(default=0.0, kw_only=True)
+
+    # Offset of the rotor's center from its axis of rotation, which turns with the rotor,
+    #   as a fraction of the even air gap's width
+    dynamic_air_gap_eccentricity: float = field(default=0.0, kw_only=True)
+
+    """
+    fault flags
+    """
+    # Whether damaged insulation lets current pass between turns of a rotor winding.
+    has_winding_short_circuit: bool = field(default=False, kw_only=True)
+
+    # Whether a rotor winding or its connection is interrupted.
+    has_winding_open_circuit: bool = field(default=False, kw_only=True)
+
+    # Whether damaged insulation lets current pass from a rotor winding to the rotor core.
+    has_winding_ground_fault: bool = field(default=False, kw_only=True)
+
+    # Whether the rotor's mass is unevenly distributed around its axis.
+    is_imbalanced: bool = field(default=False, kw_only=True)
+
+    # Whether the rotor touches the stator while turning.
+    rubs_stator: bool = field(default=False, kw_only=True)
+
+    # Whether permanent magnets of the rotor have lost field strength.
+    is_demagnetised: bool = field(default=False, kw_only=True)
+
+    """
+    derived indicators
+    """
+    @property
+    def eccentricity_percent(self) -> float:
+        # Total air-gap eccentricity in percent (from air gap width or static/dynamic offsets)
+        gap_ecc = 0.0
+        if self.nominal_air_gap_mm > 0.0:
+            gap_ecc = (
+                    abs(self.nominal_air_gap_mm - self.current_air_gap_mm) / self.nominal_air_gap_mm * 100.0
+            )
+        offset_ecc = (self.static_air_gap_eccentricity + self.dynamic_air_gap_eccentricity) * 100.0
+        return max(gap_ecc, offset_ecc)
+
+    @property
+    def has_excessive_eccentricity(self) -> bool:
+        # returns whether the air-gap eccentricity exceeds `maximum_eccentricity_percent`
+        return self.eccentricity_percent > self.maximum_eccentricity_percent
+
+    @property
+    def is_vibrating_excessively(self) -> bool:
+        # returns whether the housing vibrates more than permitted
+        return self.vibration_velocity > self.maximum_vibration_velocity
+
+    @property
+    def synchronous_speed(self) -> float:
+        # returns the mechanical speed in radians per second at which the rotor turns
+        #   in step with the grid
+        return 2 * math.pi * self.grid_frequency / self.pole_pair_count
+
+    @property
+    def slip(self) -> float:
+        # returns the fraction by which the rotor turns slower than`synchronous_speed`;
+        #   negative when it turns faster
+        return (self.synchronous_speed - self.rotational_speed) / self.synchronous_speed
+
+    @property
+    def is_overheated(self) -> bool:
+        # returns whether the winding is hotter than its insulation permits
+        return self.winding_temperature > self.maximum_winding_temperature
+
+    @classmethod
+    def fault_indicators(cls) -> tuple[property, ...]:
+        return (
+            cls.has_excessive_eccentricity,
+            cls.is_vibrating_excessively,
+            cls.is_overheated,
+        )
+
+    @property
+    def has_fault(self) -> bool:
+        # returns whether the rotor has any fault or exceeds a limit
+        return (
+                self.is_overheated
+                or self.has_winding_short_circuit
+                or self.has_winding_open_circuit
+                or self.has_winding_ground_fault
+                or self.is_imbalanced
+                or self.rubs_stator
+                or self.is_demagnetised
+                or self.has_excessive_eccentricity
+                or self.is_vibrating_excessively
+        )
+
+@dataclass(eq=False)
+class Tower(HasRootBody, HasDoors, HasFaultIndicators):
+    """
+    A tall, vertical structure that supports the nacelle and the rotor blades of a wind
+    turbine.
+    """
+
+    # Whether the tower is erected on its foundation
+    assembly_state: AssemblyState = field(
+        default=AssemblyState.UNASSEMBLED, kw_only=True
+    )
+
+    """
+    design parameters
+    """
+    # Distance from the base flange to the top flange (in metres)
+    height: float = field(default=108.0, kw_only=True)
+
+    # Number of steel sections bolted on top of each other
+    section_count: int = field(default=4, kw_only=True)
+
+    # Outer diameter of the tower shell at the base flange (in metres)
+    base_outer_diameter: float = field(default=5.99, kw_only=True)
+
+    # Outer diameter of the tower shell at the top flange (in metres)
+    top_outer_diameter: float = field(default=3.0, kw_only=True)
+
+    # Thickness of the steel shell at the base flange (in metres)
+    base_wall_thickness: float = field(default=0.05697, kw_only=True)
+
+    # Thickness of the steel shell at the top flange (in metres)
+    top_wall_thickness: float = field(default=0.02674, kw_only=True)
+
+    # Highest permissible fore-aft acceleration of the tower top (in metres per second
+    #   squared, 10-min mean); set from Penmanshiel, where it caught most of the
+    #   turbines' own oscillation stops (see `has_excessive_oscillation`)
+    maximum_fore_aft_acceleration: float = field(default=0.17, kw_only=True)
+
+    # Highest permissible side-to-side acceleration of the tower top (in metres per
+    #   second squared, 10-min mean)
+    maximum_side_to_side_acceleration: float = field(default=0.12, kw_only=True)
+
+    """
+    live state
+    """
+    # Current angle between the tower axis and the vertical (in radians)
+    inclination: float = field(default=0.0, kw_only=True)
+
+    # Current acceleration of the tower top along the rotor axis (in metres per second
+    #   squared)
+    fore_aft_acceleration: float = field(default=0.0, kw_only=True)
+
+    # Current acceleration of the tower top across the rotor axis (in metres per second
+    #   squared)
+    side_to_side_acceleration: float = field(default=0.0, kw_only=True)
+
+    """
+    fault flags
+    """
+    # Whether the protective coating of the shell is chipped or blistered, exposing steel
+    is_coating_damaged: bool = field(default=False, kw_only=True)
+
+    # Whether nuts of the anchor bolts at the base flange are corroded
+    has_corroded_anchor_nuts: bool = field(default=False, kw_only=True)
+
+    """
+    derived indicators
+    """
+    @property
+    def body(self) -> Body:
+        # returns the tower's root body, the body its faults are reported on like the
+        #   `body` of the other turbine annotations
+        return self.root
+
+    @property
+    def top_offset(self) -> float:
+        # returns the horizontal distance in metres by which the top flange stands
+        #   beside the base flange
+        return self.height * math.sin(self.inclination)
+
+    @property
+    def has_excessive_oscillation(self) -> bool:
+        # returns whether the tower top accelerates more than permitted in either
+        #   direction. With 10-min means at Penmanshiel (2018) the limits caught 43 of 56
+        #   oscillation stops of the turbines, but also some 250 windy periods without a
+        #   stop on 9 turbines in 9 months: the turbines' own monitor judges seconds, not
+        #   10-min means
+        return (
+            abs(self.fore_aft_acceleration) > self.maximum_fore_aft_acceleration
+            or abs(self.side_to_side_acceleration)
+            > self.maximum_side_to_side_acceleration
+        )
+
+    @classmethod
+    def fault_indicators(cls) -> tuple[property, ...]:
+        return (cls.has_excessive_oscillation,)
+
 
 @dataclass(eq=False)
 class RotorLock(SemanticAnnotation):
@@ -2190,6 +2874,16 @@ class Bolt(SemanticAnnotation):
     # shows the assembly state
     assembly_state: AssemblyState = field(default=AssemblyState.UNASSEMBLED, kw_only=True)
 
+    #class Fault_state(Enum):
+    #    NOMINAL = 1
+    #    CORROSION = 2
+
+    #### fault flags (as a state)
+    #fault_state: "Fault_state" = field(default=Fault_state.NOMINAL, kw_only=True)
+
+    #def get_state(self):
+    #   return self.fault_state
+
 @dataclass(eq=False)
 class Foundation(SemanticAnnotation):
     """
@@ -2199,26 +2893,30 @@ class Foundation(SemanticAnnotation):
     assembly_state: AssemblyState = field(default=AssemblyState.UNASSEMBLED, kw_only=True)
 
 @dataclass(eq=False)
-class Shaft(SemanticAnnotation):
-    """
-    A rotation mechanical component that transfers the kinematic energy captured by the rotor blades
-    to the generator or gearbox.
-    """
-    # shows the assembly state
-    assembly_state: AssemblyState = field(default=AssemblyState.UNASSEMBLED, kw_only=True)
-
-@dataclass(eq=False)
 class MainShaft(SemanticAnnotation):
     """
     A large, heavy steel cylinder that connects the rotor hub to the gearbox or generator.
     """
+
+    # The main shaft body connecting the hub and drivetrain
     body: Optional[Body] = None
+
+    # Whether the main shaft is mounted in the drivetrain
     assembly_state: AssemblyState = field(default=AssemblyState.UNASSEMBLED, kw_only=True)
 
-    # returns the joint that moves the main shaft body
-    @property
-    def joint(self):
+    """
+    live state
+    """
+    # Current resultant bending moment acting on the low-speed shaft (in kilonewton metres)
+    # In OpenFast: LSSGagMza, LSSGagMya
+    bending_moment: float = field(default=0.0, kw_only=True)
 
+    # Current speed of the main shaft (in radians/s)
+    rotational_speed: float = field(default=0.0, kw_only=True)
+
+    #### shaft joint
+    def joint(self):
+        # returns the joint that moves the main shaft body
         if self.body is None:
             return None
 
@@ -2232,7 +2930,7 @@ class MainShaft(SemanticAnnotation):
 
     def rotate(self, angle):
         # sets the angle position of main shaft joint
-        j = self.joint
+        j = self.joint()
         if j is not None:
             j.position = angle
             if hasattr(self, "_world") and self._world:
@@ -2242,7 +2940,7 @@ class MainShaft(SemanticAnnotation):
             print(f"No 'main_shaft_joint' found!'")
 
 @dataclass(eq=False)
-class FastShaft(Shaft):
+class FastShaft(SemanticAnnotation):
     """
     A secondary rotating rod that connects the gearbox output to the generator.
     Spins at high speed.
@@ -2281,7 +2979,6 @@ class HydraulicUnit(SemanticAnnotation):
     """
     """
 
-
 @dataclass(eq=False)
 class CoolingUnit(SemanticAnnotation):
     """
@@ -2300,7 +2997,6 @@ class NacelleCoolingUnit(CoolingUnit):
 class TransformerCoolingUnit(CoolingUnit):
     """
     """
-
 
 @dataclass(eq=False)
 class Bedplate(SemanticAnnotation):

@@ -133,6 +133,24 @@ class IsPerceivable:
     """
 
 
+@dataclass(eq=False)
+class HasFaultIndicators(ABC):
+    """
+    A mixin class for semantic annotations that derive fault indicators from their
+    measured state: boolean properties that are true while the annotation's measured
+    values do not match each other or exceed a limit.
+
+    Fault flags that merely record a known fault are not fault indicators.
+    """
+
+    @classmethod
+    @abstractmethod
+    def fault_indicators(cls) -> tuple[property, ...]:
+        """
+        :return: The properties of this annotation that are fault indicators.
+        """
+
+
 TKinematicStructureEntity = TypeVar(
     "TKinematicStructureEntity", bound=KinematicStructureEntity
 )

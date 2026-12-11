@@ -15,6 +15,9 @@ from segmind.datastructures.events import (
     RotationEvent,
     StopTranslationEvent,
     StopRotationEvent,
+    AirGapEccentricityEvent,
+    FaultEndEvent,
+    FaultStartEvent,
 )
 from segmind.detectors.base import SegmindContext, AbstractDetector
 from semantic_digital_twin.reasoning.predicates import InContactWith
@@ -22,6 +25,8 @@ from semantic_digital_twin.spatial_types.spatial_types import Pose
 from semantic_digital_twin.world import World
 from semantic_digital_twin.world_description.world_entity import Body
 
+from semantic_digital_twin.semantic_annotations.mixins import HasFaultIndicators
+from semantic_digital_twin.semantic_annotations.semantic_annotations import GeneratorRotor
 
 @dataclass(eq=False, repr=False)
 class ContactDetector(AbstractDetector):
@@ -288,3 +293,111 @@ class RotationDetector(MotionDetector):
         )
         context.latest_rotation_events[tracked_object] = new_event
         return new_event
+
+######################################################
+
+@dataclass(eq=False, repr=False)
+class AirGapEccentricityDetector(AbstractDetector):
+    """
+    Überwacht Generatoren (via SemanticAnnotation) und meldet ein
+    AirGapEccentricityEvent, sobald die Luftspalt-Exzentrizität den Grenzwert übersteigt.
+    """
+
+    threshold_percent: float = 15.0
+    _active_faults: Set[Body] = field(default_factory=set, init=False, repr=False)
+
+    def update_context_and_events(
+        self,
+        context: MotionStatechartContext,
+        segmind_context: SegmindContext,
+        tracked_objects: List[Body],
+    ) -> List[DetectionEvent]:
+        events: List[DetectionEvent] = []
+
+        for rotor in context.world.get_semantic_annotations_by_type(GeneratorRotor):
+            if rotor.body is None or rotor.body not in tracked_objects:
+                continue
+
+            ecc = rotor.eccentricity_percent
+            if ecc > self.threshold_percent:
+                if rotor.body not in self._active_faults:
+                    self._active_faults.add(rotor.body)
+                    events.append(
+                        AirGapEccentricityEvent(
+                            tracked_object=rotor.body,
+                            eccentricity_percent=ecc,
+                            current_air_gap_mm=rotor.current_air_gap_mm,
+                        )
+                    )
+            else:
+                self._active_faults.discard(rotor.body)
+
+        return events
+
+
+#### fault indicators of semantic annotations
+
+@dataclass(eq=False, repr=False)
+class FaultIndicatorDetector(AbstractDetector):
+    """
+    Watches the fault indicators (`HasFaultIndicators.fault_indicators`) of every
+    semantic annotation in the world that has them, and logs a :class:`FaultStartEvent`
+    when one becomes true and a :class:`FaultEndEvent` when it becomes false again, so each
+    fault is segmented into an interval.
+
+    With a ``tracked_object``, only the annotations of that body are watched; without one,
+    all annotations that have a body.
+    """
+
+    _active_faults: Set[tuple[HasFaultIndicators, property]] = field(
+        default_factory=set, init=False, repr=False
+    )
+    """
+    The (annotation, fault indicator) pairs whose fault indicator was true when last read.
+    """
+
+    def update_context_and_events(
+        self,
+        context: MotionStatechartContext,
+        segmind_context: SegmindContext,
+        tracked_objects: List[Body],
+    ) -> List[DetectionEvent]:
+        # ``tracked_objects`` holds the freely moving bodies, while faults belong to
+        # annotated bodies, which are usually fixed or jointed.
+        events: List[DetectionEvent] = []
+        for annotation in context.world.get_semantic_annotations_by_type(HasFaultIndicators):
+            if annotation.body is None:
+                continue
+            if self.tracked_object is not None and annotation.body is not self.tracked_object:
+                continue
+            for indicator in annotation.fault_indicators():
+                event_type = self._change_of(annotation, indicator)
+                if event_type is None:
+                    continue
+                events.append(
+                    event_type(
+                        tracked_object=annotation.body,
+                        annotation_name=type(annotation).__name__,
+                        fault=indicator.fget.__name__,
+                    )
+                )
+        return events
+
+    def _change_of(
+        self, annotation: HasFaultIndicators, indicator: property
+    ) -> type[FaultStartEvent] | type[FaultEndEvent] | None:
+        """
+        Reads a fault indicator and remembers whether it is true.
+
+        :return: The type of event its change since the last read starts, or ``None`` when
+            it did not change.
+        """
+        key = (annotation, indicator)
+        is_present = indicator.fget(annotation)
+        if is_present == (key in self._active_faults):
+            return None
+        if is_present:
+            self._active_faults.add(key)
+            return FaultStartEvent
+        self._active_faults.discard(key)
+        return FaultEndEvent
